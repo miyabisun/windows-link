@@ -14,9 +14,11 @@
 //! - `M <x> <y>` moves the mouse `x` counts to the right and `y` down (each -127 to
 //!   127) and answers `ok`.
 //!
-//! The cursor is put on the point by Windows (`SetCursorPos`) where Windows does it;
-//! where it does not (a program run as administrator is at the front), the board
-//! moves the cursor there (`step_toward`).
+//! The board also takes the cursor to the point, as a hand moves a mouse: fast at first,
+//! slower as it closes in (`step_toward`), and from monitor to monitor where a mouse
+//! gets through (`heading`). `SetCursorPos` would not do: while a program run as
+//! administrator is at the front, it leaves the cursor where it is (measured on
+//! 2026-11-18 with Blue Archive). The cursor stays where the board took it.
 
 #[cfg(windows)]
 pub mod windows;
@@ -49,8 +51,9 @@ pub fn move_command(counts: (i32, i32)) -> String {
 }
 
 /// How many pixels the cursor goes for a count the board moves, along each axis, as
-/// measured so far: Windows takes the cursor farther a count in a fast move than in a
-/// slow one, and how far depends on the user's pointer settings.
+/// measured so far. Windows takes the cursor as many pixels a count as the scale of the
+/// monitor it is on (1.25 at 125 %, 1 at 100 %; measured on 2026-12-02), and the user's
+/// pointer settings change it too.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pace {
     pub x: f64,
@@ -87,13 +90,14 @@ impl Pace {
     }
 }
 
-/// The counts of the board's next move from `cursor` toward `target`: as many as
-/// `pace` says the way takes, no more than the board moves at once, and none once
-/// there.
+/// The counts that take the cursor half the way from `cursor` to `target` at `pace`: one
+/// count for the last pixels, and none once there.
 ///
-/// The board moves the cursor itself where Windows will not: while a program run as
-/// administrator is at the front, `SetCursorPos` from a normal program leaves the
-/// cursor where it is (measured on 2026-11-18 with Blue Archive).
+/// Half the way each time, the cursor is fast far from the point and slows down as it
+/// closes in, as a hand moves a mouse. And where a count takes the cursor up to twice
+/// as far as known (the first step on a monitor of another scale), the step still ends
+/// short of the point: steps as long as the whole way went past it and came back, to
+/// and fro along a drag (measured on 2026-12-02).
 #[allow(
     clippy::cast_possible_truncation,
     reason = "a way across the screen, in counts, fits in i32"
@@ -101,10 +105,9 @@ impl Pace {
 pub fn step_toward(cursor: (i32, i32), target: (i32, i32), pace: Pace) -> (i32, i32) {
     let along = |from: i32, to: i32, pace: f64| {
         let left = to - from;
-        let counts = (f64::from(left) / pace).round() as i32;
+        let counts = (f64::from(left) / pace / 2.0).round() as i32;
         // The last pixels still take a count.
-        let counts = if counts == 0 { left.signum() } else { counts };
-        counts.clamp(-MAX_MOVE, MAX_MOVE)
+        if counts == 0 { left.signum() } else { counts }
     };
     (
         along(cursor.0, target.0, pace.x),
@@ -112,38 +115,255 @@ pub fn step_toward(cursor: (i32, i32), target: (i32, i32), pace: Pace) -> (i32, 
     )
 }
 
-/// How the board closes in on a point: the pace learnt so far and, along each axis,
-/// the most counts a move may still take.
+/// The board's moves that make up a step of `counts`: as few as reach that far, alike,
+/// sent back to back.
+pub fn strides(counts: (i32, i32)) -> Vec<(i32, i32)> {
+    let moves = (counts.0.abs().max(counts.1.abs()) + MAX_MOVE - 1) / MAX_MOVE;
+    let part = |counts: i32, stride: i32| counts * (stride + 1) / moves - counts * stride / moves;
+    (0..moves)
+        .map(|stride| (part(counts.0, stride), part(counts.1, stride)))
+        .collect()
+}
+
+/// A monitor's place on the desktop, in pixels; `right` and `bottom` are the first
+/// pixels past it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Screen {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// How far from a monitor's corners the cursor leaves the monitor. Within six pixels of
+/// a corner Windows let no move out, not even one along a single axis (measured on
+/// 2026-12-02 at a monitor shown at 100 %); the rest is room for larger scales.
+const CORNER: i32 = 24;
+
+/// The way out of the cursor's monitor into the next one on the way to the point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Seam {
+    /// The next monitor is to the left or right: the cursor leaves along x.
+    sideways: bool,
+    /// The last pixel of the cursor's monitor on the way out, along that axis.
+    edge: i32,
+    /// Which way out is along that axis: -1 or 1.
+    out: i32,
+    /// The stretch of the seam to leave through, along the other axis: clear of both
+    /// monitors' corners.
+    gate: (i32, i32),
+}
+
+impl Seam {
+    /// The point to head for on `next`, the monitor past the seam, on the way to
+    /// `target`: well inside the gate, so a step that ends at the gate's rim may still
+    /// leave through it.
+    fn aim(self, next: Screen, target: (i32, i32)) -> (i32, i32) {
+        let (first, last) = (self.gate.0 + CORNER, self.gate.1 - CORNER);
+        let along = |target: i32| {
+            if first <= last {
+                target.clamp(first, last)
+            } else {
+                i32::midpoint(self.gate.0, self.gate.1)
+            }
+        };
+        if self.sideways {
+            (target.0.clamp(next.left, next.right - 1), along(target.1))
+        } else {
+            (along(target.0), target.1.clamp(next.top, next.bottom - 1))
+        }
+    }
+
+    /// `step` kept inside the cursor's monitor, unless the cursor is at the gate.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "pixels to a monitor's edge, in counts, fit in i32"
+    )]
+    fn hold(self, cursor: (i32, i32), step: (i32, i32), pace: Pace) -> (i32, i32) {
+        let (along, at, counts, pace) = if self.sideways {
+            (cursor.1, cursor.0, step.0, pace.x)
+        } else {
+            (cursor.0, cursor.1, step.1, pace.y)
+        };
+        if (self.gate.0..=self.gate.1).contains(&along) {
+            return step;
+        }
+        let room = (f64::from((self.edge - at) * self.out) / pace).floor() as i32;
+        let counts = (counts * self.out).min(room) * self.out;
+        if self.sideways {
+            (counts, step.1)
+        } else {
+            (step.0, counts)
+        }
+    }
+}
+
+impl Screen {
+    fn holds(self, (x, y): (i32, i32)) -> bool {
+        (self.left..self.right).contains(&x) && (self.top..self.bottom).contains(&y)
+    }
+
+    /// The way out of this monitor into `next`, when their edges touch.
+    fn seam(self, next: Self) -> Option<Seam> {
+        // The part of the seam both monitors share, from `from` to before `end`.
+        let gate = |from: i32, end: i32| {
+            let (first, last) = (from + CORNER, end - 1 - CORNER);
+            let middle = i32::midpoint(from, end - 1);
+            (from < end).then_some(if first <= last {
+                (first, last)
+            } else {
+                (middle, middle)
+            })
+        };
+        let sideways = |edge: i32, out: i32| {
+            gate(self.top.max(next.top), self.bottom.min(next.bottom)).map(|gate| Seam {
+                sideways: true,
+                edge,
+                out,
+                gate,
+            })
+        };
+        let upright = |edge: i32, out: i32| {
+            gate(self.left.max(next.left), self.right.min(next.right)).map(|gate| Seam {
+                sideways: false,
+                edge,
+                out,
+                gate,
+            })
+        };
+        if next.left == self.right {
+            sideways(self.right - 1, 1)
+        } else if next.right == self.left {
+            sideways(self.left, -1)
+        } else if next.top == self.bottom {
+            upright(self.bottom - 1, 1)
+        } else if next.bottom == self.top {
+            upright(self.top, -1)
+        } else {
+            None
+        }
+    }
+}
+
+/// Where the cursor heads next on its way to a point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Heading {
+    /// The point itself, or a point on the next monitor on the way to it.
+    pub aim: (i32, i32),
+    seam: Option<Seam>,
+}
+
+/// Where the cursor heads from `cursor` to get to `target` over the monitors `screens`:
+/// straight for the point on its own monitor, and else for the next monitor on the way,
+/// through the part of their seam that is clear of corners.
 ///
-/// Where short moves speed up steeply, steps sized by the last pace alone never
-/// arrive: on the game PC a move of two counts took the cursor a pixel and one of four
-/// counts took it five, so it went past the point and fell short of it in turn
-/// (measured on 2026-11-18). A move that goes past the point halves what later moves
-/// may take, down to the one count that goes no farther than a pixel.
+/// A real mouse does not cross monitors as freely as `SetCursorPos` puts the cursor: a
+/// move that ends past the cursor's monitor both ways (up and to the right, say) is cut
+/// at that monitor's corner, though another monitor is there, and the corner then holds
+/// the cursor (measured on 2026-12-02: the press that never arrived stopped where three
+/// monitors meet). A move that ends past the monitor one way only goes through.
+pub fn heading(cursor: (i32, i32), target: (i32, i32), screens: &[Screen]) -> Heading {
+    let straight = Heading {
+        aim: target,
+        seam: None,
+    };
+    let on = |point| screens.iter().position(|screen| screen.holds(point));
+    let (Some(here), Some(there)) = (on(cursor), on(target)) else {
+        return straight;
+    };
+    // How many monitors each one is from the point's.
+    let mut hops: Vec<Option<u32>> = vec![None; screens.len()];
+    hops[there] = Some(0);
+    let mut reached = vec![there];
+    let mut looked = 0;
+    while let Some(&at) = reached.get(looked) {
+        looked += 1;
+        for (index, screen) in screens.iter().enumerate() {
+            if hops[index].is_none() && screen.seam(screens[at]).is_some() {
+                hops[index] = hops[at].map(|hops| hops + 1);
+                reached.push(index);
+            }
+        }
+    }
+    // Of the monitors next to the cursor's and one nearer the point's, the one the way
+    // is shortest through.
+    let from_here = hops[here];
+    let length =
+        |from: (i32, i32), to: (i32, i32)| f64::from(to.0 - from.0).hypot(f64::from(to.1 - from.1));
+    let through = |aim| length(cursor, aim) + length(aim, target);
+    screens
+        .iter()
+        .zip(&hops)
+        .filter(|(_, hops)| hops.is_some() && hops.map(|hops| hops + 1) == from_here)
+        .filter_map(|(&next, _)| {
+            let seam = screens[here].seam(next)?;
+            Some(Heading {
+                aim: seam.aim(next, target),
+                seam: Some(seam),
+            })
+        })
+        .min_by(|a, b| through(a.aim).total_cmp(&through(b.aim)))
+        .unwrap_or(straight)
+}
+
+/// How the board closes in on a point: the pace learnt so far, the most counts a step
+/// takes along its longer side and, along each axis, the most it may still take.
+///
+/// A step that goes past the point halves what later steps may take along that axis,
+/// down to the one count that goes no farther than a pixel or two: where short moves
+/// speed up, steps sized by the last pace alone go past the point and fall short of it
+/// in turn (measured on 2026-11-18).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Approach {
     pace: Pace,
+    reach: i32,
     most: (i32, i32),
 }
 
 impl Default for Approach {
     fn default() -> Self {
-        Self {
-            pace: Pace::default(),
-            most: (MAX_MOVE, MAX_MOVE),
-        }
+        Self::within(Self::FAR)
     }
 }
 
 impl Approach {
-    /// The counts of the board's next move from `cursor` toward `target`, none once
-    /// there.
-    pub fn step(self, cursor: (i32, i32), target: (i32, i32)) -> (i32, i32) {
-        let (x, y) = step_toward(cursor, target, self.pace);
-        (
-            x.clamp(-self.most.0, self.most.0),
-            y.clamp(-self.most.1, self.most.1),
-        )
+    /// A free step: eight moves back to back, which the board takes in about 50 ms
+    /// (measured on 2026-12-02). The cursor is not looked at meanwhile.
+    const FAR: i32 = MAX_MOVE * 8;
+    /// A step with a button held: one short move, so a drag goes at a hand's speed and
+    /// the program under it sees the cursor all along the way.
+    const HELD: i32 = 32;
+
+    fn within(reach: i32) -> Self {
+        Self {
+            pace: Pace::default(),
+            reach,
+            most: (reach, reach),
+        }
+    }
+
+    /// The approach of a drag, while a button is held.
+    pub fn held() -> Self {
+        Self::within(Self::HELD)
+    }
+
+    /// The counts of the board's next step from `cursor`, heading as `heading` says.
+    pub fn step(self, cursor: (i32, i32), heading: &Heading) -> (i32, i32) {
+        let (x, y) = step_toward(cursor, heading.aim, self.pace);
+        // A step cut short keeps its direction.
+        let longer = x.abs().max(y.abs());
+        let within = |counts: i32, most: i32| {
+            let counts = if longer > self.reach {
+                (counts * self.reach + longer / 2 * counts.signum()) / longer
+            } else {
+                counts
+            };
+            counts.clamp(-most, most)
+        };
+        let step = (within(x, self.most.0), within(y, self.most.1));
+        heading
+            .seam
+            .map_or(step, |seam| seam.hold(cursor, step, self.pace))
     }
 
     /// The approach after the board moved `sent` counts with `left` pixels to go, and
@@ -156,6 +376,7 @@ impl Approach {
         };
         Self {
             pace: self.pace.after(sent, went),
+            reach: self.reach,
             most: (
                 most(self.most.0, sent.0, left.0, went.0),
                 most(self.most.1, sent.1, left.1, went.1),
@@ -199,22 +420,6 @@ pub fn in_client(size: (i32, i32), x: f64, y: f64) -> (i32, i32) {
             .max(0)
     };
     (along(size.0, x), along(size.1, y))
-}
-
-/// The points the cursor visits after `from` while dragging to `to`: `steps` even
-/// steps, the last one `to` itself.
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "a point between two screen points fits in i32"
-)]
-pub fn glide(from: (i32, i32), to: (i32, i32), steps: u32) -> Vec<(i32, i32)> {
-    let between = |a: i32, b: i32, step: u32| {
-        let part = f64::from(step) / f64::from(steps);
-        (f64::from(a) + f64::from(b - a) * part).round() as i32
-    };
-    (1..=steps)
-        .map(|step| (between(from.0, to.0, step), between(from.1, to.1, step)))
-        .collect()
 }
 
 /// Whether a line read from a port is the board's greeting.
@@ -444,8 +649,8 @@ pub enum MouseError {
     Failed(String),
 }
 
-/// Brings a program's window forward, puts the cursor on a point of it, clicks,
-/// drags or turns the wheel there with the mouse board and puts the cursor back.
+/// Brings a program's window forward, takes the cursor to a point of it and clicks,
+/// drags or turns the wheel there, all with the mouse board. The cursor stays there.
 pub trait Pointer: Send + Sync + 'static {
     fn act(&self, gesture: &Gesture) -> Result<(), MouseError>;
 }
@@ -485,10 +690,12 @@ pub mod fake {
 
 #[cfg(test)]
 mod tests {
+    use std::mem;
+
     use super::{
-        Approach, ClickRequest, DragRequest, Motion, MouseButton, Pace, PlanError, Reply,
-        WheelRequest, buttons_command, candidate_ports, glide, in_client, is_greeting,
-        move_command, plan, reply, step_toward, wheel_command,
+        Approach, ClickRequest, DragRequest, MAX_MOVE, Motion, MouseButton, Pace, PlanError, Reply,
+        Screen, WheelRequest, buttons_command, candidate_ports, heading, in_client, is_greeting,
+        move_command, plan, reply, step_toward, strides, wheel_command,
     };
 
     #[test]
@@ -512,28 +719,46 @@ mod tests {
     }
 
     #[test]
-    fn a_step_toward_the_target_is_as_long_as_the_pace_says_within_the_boards_reach() {
+    fn a_step_takes_the_cursor_half_the_way_to_the_point() {
         let even = Pace::default();
         assert_eq!(step_toward((100, 100), (100, 100), even), (0, 0), "there");
-        assert_eq!(step_toward((0, 0), (40, -25), even), (40, -25));
+        assert_eq!(step_toward((0, 0), (40, -24), even), (20, -12));
+        assert_eq!(step_toward((-1262, 1410), (720, 78), even), (991, -666));
+        // Windows takes the cursor 1.25 pixels a count on a monitor at 125 %.
+        let scaled = Pace { x: 1.25, y: 1.25 };
+        assert_eq!(step_toward((0, 0), (100, -50), scaled), (40, -20));
         assert_eq!(
-            step_toward((-1262, 1410), (720, 78), even),
-            (127, -127),
-            "no farther than the board moves at once"
-        );
-        // Windows takes the cursor three pixels a count at this speed: a third as many counts.
-        let fast = Pace { x: 3.0, y: 3.0 };
-        assert_eq!(step_toward((0, 0), (90, -30), fast), (30, -10));
-        assert_eq!(
-            step_toward((0, 0), (1, -1), fast),
+            step_toward((0, 0), (1, -1), scaled),
             (1, -1),
             "the last pixel still takes a count"
         );
         assert_eq!(
-            step_toward((5, 0), (5, 9), fast),
-            (0, 3),
+            step_toward((5, 0), (5, 9), scaled),
+            (0, 4),
             "one axis at rest"
         );
+    }
+
+    #[test]
+    fn a_long_step_is_the_boards_moves_back_to_back() {
+        assert_eq!(strides((0, 0)), []);
+        assert_eq!(strides((40, -3)), [(40, -3)]);
+        assert_eq!(strides((127, -127)), [(127, -127)]);
+        assert_eq!(strides((128, 0)), [(64, 0), (64, 0)]);
+        assert_eq!(strides((-300, 10)), [(-100, 3), (-100, 3), (-100, 4)]);
+        for counts in [(1016, -999), (-1, 1016), (700, 0), (129, 255)] {
+            let moves = strides(counts);
+            let sum = moves
+                .iter()
+                .fold((0, 0), |sum, m| (sum.0 + m.0, sum.1 + m.1));
+            assert_eq!(sum, counts);
+            assert!(
+                moves
+                    .iter()
+                    .all(|m| m.0.abs() <= MAX_MOVE && m.1.abs() <= MAX_MOVE),
+                "{moves:?}"
+            );
+        }
     }
 
     #[test]
@@ -551,8 +776,8 @@ mod tests {
         assert_eq!(slow, Pace { x: 0.25, y: 1.0 });
     }
 
-    /// A cursor as Windows moves it: fast moves go farther a count than slow ones, and
-    /// the screen ends at its edges.
+    /// A cursor as Windows moves it with pointer acceleration: fast moves go farther a
+    /// count than slow ones, and the screen ends at its edges.
     fn glide_by(cursor: (i32, i32), counts: (i32, i32)) -> (i32, i32) {
         #[allow(
             clippy::cast_possible_truncation,
@@ -568,26 +793,40 @@ mod tests {
         )
     }
 
-    /// Where the cursor ends once an approach from `start` says it is on `target`;
-    /// `moved` takes the cursor and the counts of a move, and gives where it went.
+    /// Where the cursor is after each step of `approach` from `start` to `target` over
+    /// `screens`, as the board's driver takes them; `moved` takes the cursor and the
+    /// counts of one move of the board, and gives where the cursor went.
+    fn walked(
+        approach: Approach,
+        start: (i32, i32),
+        target: (i32, i32),
+        screens: &[Screen],
+        mut moved: impl FnMut((i32, i32), (i32, i32)) -> (i32, i32),
+    ) -> Vec<(i32, i32)> {
+        let (mut cursor, mut approach, mut way) = (start, approach, vec![]);
+        while cursor != target {
+            let heading = heading(cursor, target, screens);
+            let step = approach.step(cursor, &heading);
+            let now = strides(step).into_iter().fold(cursor, &mut moved);
+            let left = (heading.aim.0 - cursor.0, heading.aim.1 - cursor.1);
+            approach = approach.after(step, left, (now.0 - cursor.0, now.1 - cursor.1));
+            cursor = now;
+            way.push(cursor);
+            assert!(way.len() < 80, "{start:?} to {target:?} does not settle");
+        }
+        way
+    }
+
+    /// The same on one screen, saying only where the cursor ends.
     fn approached(
         start: (i32, i32),
         target: (i32, i32),
-        mut moved: impl FnMut((i32, i32), (i32, i32)) -> (i32, i32),
+        moved: impl FnMut((i32, i32), (i32, i32)) -> (i32, i32),
     ) -> (i32, i32) {
-        let (mut cursor, mut approach, mut count) = (start, Approach::default(), 0);
-        loop {
-            let step = approach.step(cursor, target);
-            if step == (0, 0) {
-                return cursor;
-            }
-            let now = moved(cursor, step);
-            let left = (target.0 - cursor.0, target.1 - cursor.1);
-            approach = approach.after(step, left, (now.0 - cursor.0, now.1 - cursor.1));
-            cursor = now;
-            count += 1;
-            assert!(count < 60, "{start:?} to {target:?} does not settle");
-        }
+        walked(Approach::default(), start, target, &[], moved)
+            .last()
+            .copied()
+            .unwrap_or(start)
     }
 
     #[test]
@@ -603,9 +842,9 @@ mod tests {
         }
     }
 
-    /// A cursor under a steep pointer curve, as on the game PC (2026-11-18): a move of
-    /// two counts took it about a pixel and one of four counts took it five. The part
-    /// of a pixel a move leaves over counts toward the next move.
+    /// A cursor under a steep pointer curve, as taken for the game PC's on 2026-11-18: a
+    /// move of two counts took it about a pixel and one of four counts took it five. The
+    /// part of a pixel a move leaves over counts toward the next move.
     struct SteepCursor {
         at: (f64, f64),
     }
@@ -632,38 +871,252 @@ mod tests {
 
     #[test]
     fn an_approach_settles_where_short_moves_speed_up_steeply() {
-        // The drag that never arrived on 2026-11-18: thirty even steps down a list, the
-        // cursor going past each point and falling short of it in turn.
-        let (from, to) = ((957, 571), (957, 998));
+        // Thirty short ways down a list, one after another.
+        let from = (957, 571);
         let mut cursor = SteepCursor {
             at: (f64::from(from.0), f64::from(from.1)),
         };
         let mut at = from;
-        for point in glide(from, to, 30) {
+        for hop in 1..=30 {
+            let point = (957, 571 + 427 * hop / 30);
             at = approached(at, point, |_, step| cursor.moved(step));
             assert_eq!(at, point);
         }
     }
 
+    fn screen(left: i32, top: i32, right: i32, bottom: i32) -> Screen {
+        Screen {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    /// The cursor as Windows moved it over the game PC's four monitors (measured on
+    /// 2026-12-02 with the board): a count takes it as many pixels as the scale of the
+    /// monitor it is on; a move that ends past that monitor both ways is cut at the
+    /// monitor's corner, though another monitor is there; and within six pixels of a
+    /// corner no move leaves the monitor.
+    struct Desk {
+        screens: Vec<(Screen, f64)>,
+        at: (i32, i32),
+    }
+
+    impl Desk {
+        const SNAG: i32 = 6;
+
+        fn game_pc(at: (i32, i32)) -> Self {
+            Self {
+                screens: vec![
+                    (screen(0, 0, 2560, 1440), 1.25),
+                    (screen(1920, 1440, 3840, 2720), 1.25),
+                    (screen(0, 1440, 1920, 2520), 1.0),
+                    (screen(-1600, -51, 0, 2509), 1.25),
+                ],
+                at,
+            }
+        }
+
+        fn screens(&self) -> Vec<Screen> {
+            self.screens.iter().map(|(screen, _)| *screen).collect()
+        }
+
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "pixels on a screen fit in i32"
+        )]
+        fn moved(&mut self, counts: (i32, i32)) -> (i32, i32) {
+            let (here, scale) = *self
+                .screens
+                .iter()
+                .find(|(screen, _)| screen.holds(self.at))
+                .expect("the cursor is on a monitor");
+            let pixels = |count: i32| (f64::from(count) * scale).round() as i32;
+            let to = (self.at.0 + pixels(counts.0), self.at.1 + pixels(counts.1));
+            let out = (
+                !(here.left..here.right).contains(&to.0),
+                !(here.top..here.bottom).contains(&to.1),
+            );
+            let near_a_corner =
+                |at: i32, from: i32, end: i32| at - from < Self::SNAG || end - 1 - at < Self::SNAG;
+            let on_a_monitor = self.screens.iter().any(|(screen, _)| screen.holds(to));
+            let leaves = match out {
+                (false, false) => true,
+                (true, true) => false,
+                (true, false) => {
+                    on_a_monitor
+                        && !near_a_corner(self.at.1, here.top, here.bottom)
+                        && !near_a_corner(to.1, here.top, here.bottom)
+                }
+                (false, true) => {
+                    on_a_monitor
+                        && !near_a_corner(self.at.0, here.left, here.right)
+                        && !near_a_corner(to.0, here.left, here.right)
+                }
+            };
+            self.at = if leaves {
+                to
+            } else {
+                (
+                    to.0.clamp(here.left, here.right - 1),
+                    to.1.clamp(here.top, here.bottom - 1),
+                )
+            };
+            self.at
+        }
+    }
+
+    /// The way of `approach` over the game PC's monitors.
+    fn over_the_desk(approach: Approach, start: (i32, i32), target: (i32, i32)) -> Vec<(i32, i32)> {
+        let mut desk = Desk::game_pc(start);
+        let screens = desk.screens();
+        walked(approach, start, target, &screens, |_, stride| {
+            desk.moved(stride)
+        })
+    }
+
     #[test]
-    fn a_move_past_the_point_halves_what_later_moves_may_take() {
-        let approach = Approach::default();
-        assert_eq!(approach.step((0, 0), (40, -25)), (40, -25));
+    fn the_cursor_gets_past_the_place_where_three_monitors_meet() {
+        // The press that failed five times on 2026-12-02: from the user's cursor on the
+        // lower left monitor to a button on the right of the main one.
+        let way = over_the_desk(Approach::default(), (954, 2356), (2269, 338));
+        assert_eq!(way.last(), Some(&(2269, 338)));
+        assert!(way.len() < 25, "{} steps", way.len());
+    }
+
+    #[test]
+    fn the_cursor_gets_from_any_monitor_to_any_other() {
+        // On each monitor: its middle, a corner that holds the cursor, and a point by a seam.
+        let points = [
+            (1280, 720),
+            (2559, 1439),
+            (2269, 338),
+            (1925, 1430),
+            (2880, 2080),
+            (1920, 1440),
+            (3839, 2719),
+            (960, 1980),
+            (1919, 1440),
+            (0, 1440),
+            (954, 2356),
+            (-800, 1200),
+            (-1, 1440),
+            (-1600, -51),
+        ];
+        for start in points {
+            for target in points {
+                let way = over_the_desk(Approach::default(), start, target);
+                assert_eq!(
+                    way.last().copied().unwrap_or(start),
+                    target,
+                    "from {start:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_cursor_heads_for_the_point_on_its_monitor_and_else_for_the_way_out() {
+        let screens = Desk::game_pc((0, 0)).screens();
+        // The point is on the cursor's monitor: straight there, also beside a seam.
+        assert_eq!(heading((100, 100), (2269, 338), &screens).aim, (2269, 338));
+        // To the monitor above: for the point, as far as the seam is clear of corners.
+        assert_eq!(heading((954, 2356), (1280, 720), &screens).aim, (1280, 720));
+        assert_eq!(heading((954, 2356), (2269, 338), &screens).aim, (1871, 338));
+        assert_eq!(heading((954, 2356), (5, 5), &screens).aim, (48, 5));
+        // Two monitors away: for the nearest pixels of the one between.
         assert_eq!(
-            approach.step((-1262, 1410), (720, 78)),
-            (127, -127),
-            "no farther than the board moves at once"
+            heading((-800, 2000), (3000, 2000), &screens).aim,
+            (1919, 2000)
+        );
+        // Without monitors known, or off them all: straight for the point.
+        assert_eq!(heading((954, 2356), (2269, 338), &[]).aim, (2269, 338));
+        assert_eq!(heading((954, 9000), (2269, 338), &screens).aim, (2269, 338));
+    }
+
+    #[test]
+    fn a_step_leaves_a_monitor_clear_of_its_corners_only() {
+        let screens = Desk::game_pc((0, 0)).screens();
+        let (approach, target) = (Approach::default(), (2269, 338));
+        let step = |cursor| approach.step(cursor, &heading(cursor, target, &screens));
+        // At the gate the step goes on over the seam, on a slant too.
+        assert_eq!(step((954, 2356)), (459, -1009));
+        assert_eq!(step((1895, 1460)), (-12, -561));
+        // Beside the corner it goes as far as the monitor's edge, and along it.
+        assert_eq!(step((1900, 1460)), (-15, -20));
+        assert_eq!(step((1919, 1440)), (-24, 0));
+        // The same toward the monitor to the right, from below its corner.
+        let right = |cursor| approach.step(cursor, &heading(cursor, (3000, 2000), &screens));
+        assert_eq!(right((1900, 1450)), (19, 275));
+        assert_eq!(right((1900, 1500)), (550, 250));
+    }
+
+    #[test]
+    fn the_cursor_is_fast_far_from_the_point_and_slows_down_toward_it() {
+        let (start, target) = ((300, 700), (2300, 700));
+        let way = over_the_desk(Approach::default(), start, target);
+        let mut before = start.0;
+        let lengths: Vec<i32> = way
+            .iter()
+            .map(|at| at.0 - mem::replace(&mut before, at.0))
+            .collect();
+        assert!(lengths[0] > 1000, "{lengths:?}");
+        assert!(
+            lengths.windows(2).all(|pair| pair[0] >= pair[1]),
+            "{lengths:?}"
+        );
+        assert!(lengths.iter().all(|&length| length > 0), "{lengths:?}");
+        assert_eq!(lengths.last(), Some(&1));
+    }
+
+    #[test]
+    fn the_cursor_never_goes_past_the_point_on_a_scaled_monitor() {
+        // The drag that went to and fro on 2026-12-02: on a monitor at 125 %, each of
+        // its thirty short ways went past its point and came back.
+        for length in [1, 2, 3, 12, 47, 300, 1412] {
+            let (start, target) = ((527, 700), (527 + length, 700));
+            for approach in [Approach::default(), Approach::held()] {
+                let way = over_the_desk(approach, start, target);
+                assert!(way.iter().all(|at| at.0 <= target.0), "{length}: {way:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_drag_goes_at_a_hands_speed_and_straight() {
+        let screens = Desk::game_pc((0, 0)).screens();
+        let (approach, target) = (Approach::held(), (1939, 400));
+        let step = |cursor| approach.step(cursor, &heading(cursor, target, &screens));
+        // A short move at a time, both axes cut alike so the way stays straight.
+        assert_eq!(step((527, 700)), (32, -7));
+        assert_eq!(step((1939, 1000)), (0, -32));
+        assert_eq!(step((1929, 396)), (5, 2), "the last stretch slows down");
+        let way = over_the_desk(approach, (527, 700), target);
+        assert_eq!(way.last(), Some(&target));
+        assert!(way.len() > 30, "{} moves", way.len());
+    }
+
+    #[test]
+    fn a_step_past_the_point_halves_what_later_steps_may_take() {
+        let straight = |target| heading((0, 0), target, &[]);
+        let approach = Approach::default();
+        assert_eq!(approach.step((0, 0), &straight((40, -24))), (20, -12));
+        assert_eq!(
+            approach.step((0, 0), &straight((6000, -30))),
+            (1016, -5),
+            "no more than eight moves of the board, cut alike along both axes"
         );
         // Eight counts took the cursor past a point two pixels away, along x only.
         let past = approach.after((8, 8), (2, 20), (5, 8));
-        assert_eq!(past.step((0, 0), (100, 100)), (4, 100));
+        assert_eq!(past.step((0, 0), &straight((100, 100))), (4, 50));
         // Short of the point, or pushed along an axis the board did not move: no limit.
         let short = approach.after((8, 0), (20, 0), (5, 3));
-        assert_eq!(short.step((0, 0), (0, 100)), (0, 100));
+        assert_eq!(short.step((0, 0), &straight((0, 100))), (0, 50));
         // The limit only goes down, to the one count that goes no farther than a pixel.
         let slowest = past.after((1, 0), (1, 0), (2, 0));
-        assert_eq!(slowest.step((0, 0), (100, 0)).0, 1);
-        assert_eq!(slowest.step((0, 0), (-100, 0)).0, -1);
+        assert_eq!(slowest.step((0, 0), &straight((100, 0))).0, 1);
+        assert_eq!(slowest.step((0, 0), &straight((-100, 0))).0, -1);
     }
 
     #[test]
@@ -688,20 +1141,6 @@ mod tests {
             "the far edge is the last pixel inside, not the first one outside"
         );
         assert_eq!(in_client((0, 0), 1.0, 1.0), (0, 0), "a window with no area");
-    }
-
-    #[test]
-    fn a_drag_glides_in_even_steps_and_ends_on_its_target() {
-        assert_eq!(
-            glide((0, 100), (40, 80), 4),
-            [(10, 95), (20, 90), (30, 85), (40, 80)]
-        );
-        assert_eq!(
-            glide((5, 5), (5, 5), 2),
-            [(5, 5), (5, 5)],
-            "a drag that goes nowhere still ends on its target"
-        );
-        assert_eq!(glide((0, 0), (-3, 1), 1), [(-3, 1)]);
     }
 
     #[test]

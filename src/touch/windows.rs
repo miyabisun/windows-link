@@ -55,14 +55,13 @@ static BOARD_AT_WORK: AtomicBool = AtomicBool::new(false);
 
 /// Nothing is moved back while this lives: the mouse board is at work (see `mouse`).
 ///
-/// The board is a real mouse, so its presses and wheel turns tell the hook that the
-/// user's mouse is at the point the board visits. The cursor, once put back where the
-/// user left it, was then taken to that point again, and a drag could be pulled off
-/// its way while the button was down (measured on 2026-11-18).
+/// The board is a real mouse, and the cursor stays where it took it. Moved back
+/// meanwhile, a drag could be pulled off its way while the button was down (measured
+/// on 2026-11-18).
 pub struct BoardAtWork(());
 
-/// Keep the cursor keeper still until the returned value is dropped; drop it after the
-/// cursor is put back.
+/// Keep the cursor keeper still until the returned value is dropped; drop it once the
+/// board is done.
 pub fn board_at_work() -> BoardAtWork {
     BOARD_AT_WORK.store(true, Ordering::Relaxed);
     BoardAtWork(())
@@ -70,7 +69,7 @@ pub fn board_at_work() -> BoardAtWork {
 
 impl Drop for BoardAtWork {
     fn drop(&mut self) {
-        // The cursor is back where the user left it: that is the real mouse's place.
+        // Where the board left the cursor is the real mouse's place from now on.
         let mut point = POINT::default();
         // SAFETY: `point` is a live local the call writes the cursor position into.
         if unsafe { GetCursorPos(&raw mut point) }.is_ok() {

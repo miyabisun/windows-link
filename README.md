@@ -268,12 +268,12 @@ The request names the program in `process`, by the file name it runs under, such
 `BlueArchive.exe`. Each one:
 
 1. brings the program forward and checks that its window shows at the point,
-2. puts the cursor on the point,
-3. presses, drags or turns the wheel,
-4. puts the cursor back where it was.
+2. takes the cursor to the point,
+3. presses, drags or turns the wheel.
 
-Where Windows does not move the cursor, the board moves it as a mouse does. The server
-reads where the cursor is after each step, until it is on the point.
+The board moves the cursor as a hand moves a mouse: fast at first, slower as it closes
+in on the point, and it leaves the cursor there. A drag goes at a hand's speed. The
+server reads where the cursor is after each step, until it is on the point.
 
 Any running program that has a window can be named; it needs no button in the
 configuration. The board is a real mouse: a request does in that window what a hand on

@@ -8,18 +8,20 @@ use std::{
 };
 
 use serialport::{ClearBuffer, SerialPort, SerialPortType};
-use windows::Win32::{
-    Foundation::{HWND, POINT, RECT},
-    Graphics::Gdi::ClientToScreen,
-    UI::WindowsAndMessaging::{
-        GA_ROOT, GetAncestor, GetClientRect, GetCursorPos, GetForegroundWindow, SetCursorPos,
-        WindowFromPoint,
+use windows::{
+    Win32::{
+        Foundation::{HWND, LPARAM, POINT, RECT},
+        Graphics::Gdi::{ClientToScreen, EnumDisplayMonitors, HDC, HMONITOR},
+        UI::WindowsAndMessaging::{
+            GA_ROOT, GetAncestor, GetClientRect, GetCursorPos, GetForegroundWindow, WindowFromPoint,
+        },
     },
+    core::BOOL,
 };
 
 use super::{
-    Approach, Gesture, Motion, MouseError, Pointer, Reply, buttons_command, candidate_ports, glide,
-    in_client, is_greeting, move_command, reply, wheel_command,
+    Approach, Gesture, Motion, MouseError, Pointer, Reply, Screen, buttons_command,
+    candidate_ports, heading, in_client, is_greeting, move_command, reply, strides, wheel_command,
 };
 use crate::{
     launch::{Launcher, Program, windows::main_window_of},
@@ -29,8 +31,6 @@ use crate::{
 const BAUD: u32 = 115_200;
 /// The board answers a command within this time (turning 20 notches included).
 const ANSWER: Duration = Duration::from_secs(1);
-/// The app reads the mouse on its next frames, while the cursor is still over it.
-const SETTLE: Duration = Duration::from_millis(200);
 /// The app sees the cursor arrive before anything is pressed or turned, and a button
 /// stays down this long in a click (and up between the two presses of a double click).
 /// Blue Archive missed a click of 50 ms made at once on arrival; it took one made
@@ -40,16 +40,13 @@ const PRESS: Duration = Duration::from_millis(100);
 /// How long a window may take to come to the front once asked, and how often to look.
 const FRONT_WAIT: Duration = Duration::from_secs(1);
 const FRONT_LOOK: Duration = Duration::from_millis(20);
-/// The steps the cursor takes in a drag, and the pause after each.
-const DRAG_STEPS: u32 = 30;
-const DRAG_STEP: Duration = Duration::from_millis(10);
 /// Windows has moved the cursor this long after the board answered a move (the board
 /// reports to the PC every 8 ms).
 const MOVED: Duration = Duration::from_millis(20);
-/// The most moves the board makes to reach a point, and the most in a row that leave
+/// The most steps the board takes to reach a point, and the most in a row that leave
 /// the cursor where it is, before giving up.
-const MOVES: u32 = 300;
-const STILL_MOVES: u32 = 25;
+const STEPS: u32 = 300;
+const STILL_STEPS: u32 = 25;
 
 pub struct WindowsPointer {
     launcher: Arc<dyn Launcher>,
@@ -118,29 +115,30 @@ impl WindowsPointer {
         Err(MouseError::NoMouse)
     }
 
-    /// Put the cursor on `target`. Windows moves it where it may; while a program run as
-    /// administrator is at the front it may not (the cursor stays where it is), and the
-    /// board moves it as a mouse does, step by step until it is there.
-    fn put_cursor(&self, target: POINT) -> Result<(), MouseError> {
-        // SAFETY: SetCursorPos only takes coordinates.
-        let _ = unsafe { SetCursorPos(target.x, target.y) };
+    /// Take the cursor to `target` as a mouse does: step by step, each made of the
+    /// board's moves back to back, looking where the cursor is after each step.
+    fn put_cursor(&self, target: POINT, mut approach: Approach) -> Result<(), MouseError> {
         let target = (target.x, target.y);
-        let (mut approach, mut still) = (Approach::default(), 0);
-        for _ in 0..MOVES {
+        let screens = screens();
+        let mut still = 0;
+        for _ in 0..STEPS {
             let cursor = cursor_now();
-            let step = approach.step(cursor, target);
-            if step == (0, 0) {
+            if cursor == target {
                 return Ok(());
             }
-            self.send(&move_command(step))?;
+            let heading = heading(cursor, target, &screens);
+            let step = approach.step(cursor, &heading);
+            for stride in strides(step) {
+                self.send(&move_command(stride))?;
+            }
             sleep(MOVED);
             let now = cursor_now();
             let went = (now.0 - cursor.0, now.1 - cursor.1);
             still = if went == (0, 0) { still + 1 } else { 0 };
-            if still > STILL_MOVES {
+            if still > STILL_STEPS {
                 break;
             }
-            let left = (target.0 - cursor.0, target.1 - cursor.1);
+            let left = (heading.aim.0 - cursor.0, heading.aim.1 - cursor.1);
             approach = approach.after(step, left, went);
         }
         Err(MouseError::Failed(
@@ -148,8 +146,9 @@ impl WindowsPointer {
         ))
     }
 
-    /// Press, drag or turn, with the cursor already on `from` (`to` is where a drag ends).
-    fn perform(&self, motion: Motion, from: POINT, to: POINT) -> Result<(), MouseError> {
+    /// Press, drag or turn, with the cursor already where it starts (`to` is where a
+    /// drag ends).
+    fn perform(&self, motion: Motion, to: POINT) -> Result<(), MouseError> {
         match motion {
             Motion::Wheel { notches } => self.send(&wheel_command(notches)),
             Motion::Click { button, count } => {
@@ -167,18 +166,47 @@ impl WindowsPointer {
                 self.send(&buttons_command(button.mask()))?;
                 sleep(PRESS);
                 // The button is let go wherever the cursor got to.
-                let moved = glide((from.x, from.y), (to.x, to.y), DRAG_STEPS)
-                    .into_iter()
-                    .try_for_each(|(x, y)| {
-                        let there = self.put_cursor(POINT { x, y });
-                        sleep(DRAG_STEP);
-                        there
-                    });
+                let moved = self.put_cursor(to, Approach::held());
                 sleep(PRESS);
                 self.send(&buttons_command(0)).and(moved)
             }
         }
     }
+}
+
+unsafe extern "system" fn collect_screen(
+    _: HMONITOR,
+    _: HDC,
+    place: *mut RECT,
+    data: LPARAM,
+) -> BOOL {
+    // SAFETY: `data` is the address of the `Vec` that `screens` passes to EnumDisplayMonitors,
+    // which calls back synchronously while that `Vec` is borrowed for nothing else; `place` is the
+    // monitor's rectangle, valid for this call.
+    let (list, place) = unsafe { (&mut *(data.0 as *mut Vec<Screen>), &*place) };
+    list.push(Screen {
+        left: place.left,
+        top: place.top,
+        right: place.right,
+        bottom: place.bottom,
+    });
+    BOOL::from(true)
+}
+
+/// Where the monitors are on the desktop; none when Windows does not say.
+fn screens() -> Vec<Screen> {
+    let mut list: Vec<Screen> = Vec::new();
+    // SAFETY: `collect_screen` reads `data` as the `Vec` given here, which outlives the
+    // synchronous call.
+    let _ = unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect_screen),
+            LPARAM(std::ptr::from_mut(&mut list) as isize),
+        )
+    };
+    list
 }
 
 /// Where the cursor is.
@@ -259,20 +287,12 @@ impl Pointer for WindowsPointer {
             return Err(MouseError::Covered);
         }
 
-        // The mouse acts on whatever is under the cursor, so the cursor visits the
-        // point and then goes back where the user left it. The touch cursor keeper
-        // would take the board for the user's mouse, so it waits meanwhile.
-        let keeper_waits = board_at_work();
-        let (x, y) = cursor_now();
-        let saved = POINT { x, y };
-        let result = self.put_cursor(from).and_then(|()| {
-            sleep(ARRIVED);
-            let done = self.perform(gesture.motion, from, to);
-            sleep(SETTLE);
-            done
-        });
-        let _ = self.put_cursor(saved);
-        drop(keeper_waits);
-        result
+        // The cursor goes to the point and stays there, as after a hand's work. The
+        // touch cursor keeper waits meanwhile: it takes its place from the cursor again
+        // once the board is done.
+        let _keeper_waits = board_at_work();
+        self.put_cursor(from, Approach::default())?;
+        sleep(ARRIVED);
+        self.perform(gesture.motion, to)
     }
 }

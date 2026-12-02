@@ -135,7 +135,7 @@ fn tools() -> Value {
           "description": "ボタンの一覧（id・type・label・state）。type が automation.hold のボタンの state.held が true の間（ユーザーが操作中）、マウスの道具は user_operating で失敗する",
           "inputSchema": { "type": "object", "properties": {} } },
         { "name": "mouse_click",
-          "description": "process で指定したプログラムの窓の中の点を、本物のUSBマウス（マウスボード）でクリックする。その窓を前に出し、カーソルをその点へ移して押し、カーソルを元の位置へ戻す。管理者権限で動くプログラムにも届く。そのプログラムに窓が無いと no_window、ほかの窓がその点を覆っていると covered で失敗する",
+          "description": "process で指定したプログラムの窓の中の点を、本物のUSBマウス（マウスボード）でクリックする。その窓を前に出し、カーソルをその点へ移して押す（カーソルはその点に残る）。管理者権限で動くプログラムにも届く。そのプログラムに窓が無いと no_window、ほかの窓がその点を覆っていると covered で失敗する",
           "inputSchema": { "type": "object", "required": ["process", "x", "y"], "properties": {
               "process": process, "x": across("クリックする点"), "y": down("クリックする点"), "button": button,
               "count": { "type": "integer", "minimum": 1, "maximum": 2,
