@@ -78,16 +78,19 @@ fn reply(status: StatusCode, id: &Value, result: Result<Value, (i64, &str)>) -> 
         .into_response()
 }
 
-/// Calls the API for the tool in `params`; the API's answer is the tool's text, an
-/// error status its error.
+/// Calls the API for the tool in `params`; the API's answer is the tool's text (or image
+/// plus metadata text for inline screenshots), an error status its error.
 async fn call(api: Router, params: &Value) -> Result<Value, (i64, &'static str)> {
-    // The path of the mouse's request; the tool's arguments are its body, the program
-    // (`process`) included, so the caller says in which window the mouse works.
-    let path = match params["name"].as_str().unwrap_or_default() {
+    // The path of the request; the tool's arguments are its body, the program
+    // (`process`) included, so the caller says which window to inspect or operate on.
+    let name = params["name"].as_str().unwrap_or_default();
+    let path = match name {
         "list_buttons" => None,
         "mouse_click" => Some("/mouse/click"),
         "mouse_drag" => Some("/mouse/drag"),
         "mouse_wheel" => Some("/mouse/wheel"),
+        "window_state" => Some("/window/state"),
+        "window_screenshot" => Some("/window/screenshot"),
         _ => return Err((-32602, "unknown tool")),
     };
     let request = Request::builder().header(header::CONTENT_TYPE, "application/json");
@@ -110,6 +113,22 @@ async fn call(api: Router, params: &Value) -> Result<Value, (i64, &'static str)>
             |_| String::new(),
             |b| String::from_utf8_lossy(&b).into_owned(),
         );
+    if !failed
+        && name == "window_screenshot"
+        && let Ok(mut body) = serde_json::from_str::<Value>(&text)
+        && body.get("output").and_then(Value::as_str) == Some("inline")
+        && let Some(data) = body.as_object_mut().and_then(|obj| obj.remove("data"))
+        && let Some(data) = data.as_str()
+        && let Some(mime_type) = body.get("mime_type").and_then(Value::as_str)
+    {
+        return Ok(json!({
+            "content": [
+                { "type": "image", "data": data, "mimeType": mime_type },
+                { "type": "text", "text": body.to_string() },
+            ],
+            "isError": false,
+        }));
+    }
     Ok(json!({
         "content": [{ "type": "text", "text": if text.is_empty() { "null".to_owned() } else { text } }],
         "isError": failed,
@@ -119,7 +138,7 @@ async fn call(api: Router, params: &Value) -> Result<Value, (i64, &'static str)>
 /// The tools with the schemas of their arguments.
 fn tools() -> Value {
     let process = json!({ "type": "string",
-        "description": "操作する窓を持つプログラムの実行ファイル名（例: BlueArchive.exe、notepad.exe）。動いているプログラムなら、設定に無いものも指定できる。パスは付けない" });
+        "description": "操作・確認する窓を持つプログラムの実行ファイル名（例: BlueArchive.exe、notepad.exe）。動いているプログラムなら、設定に無いものも指定できる。パスは付けない" });
     let across = |what: &str| {
         json!({ "type": "number", "minimum": 0, "maximum": 1,
             "description": format!("{what}。窓の表示領域の左端を0、右端を1とした横の位置") })
@@ -151,12 +170,31 @@ fn tools() -> Value {
               "process": process, "x": across("ホイールを回す点"), "y": down("ホイールを回す点"),
               "notches": { "type": "integer", "minimum": -20, "maximum": 20,
                   "description": "回す段数（1〜20。負の数で下へスクロール）" } } } },
+        { "name": "window_state",
+          "description": "process で指定したプログラムのメインウィンドウの状態（存在・タイトル・PID・可視・最小化・最前面・クライアント領域の物理ピクセル矩形・Zオーダー上の他ウィンドウによる遮蔽の有無と一覧）を返す。窓が無いときは found: false で返す",
+          "inputSchema": { "type": "object", "required": ["process"], "properties": {
+              "process": process } } },
+        { "name": "window_screenshot",
+          "description": "process で指定したプログラムのメインウィンドウの表示領域（クライアント領域）をオンデマンド撮影する。管理者権限で動くプログラムや他ウィンドウの背後でも撮影でき、画像の正規化座標 (0..1, 0..1) は mouse_click 等の (x, y) と一致する。窓が無いと no_window、最小化時は window_minimized、表示領域が空だと empty_window で失敗する",
+          "inputSchema": { "type": "object", "required": ["process"], "properties": {
+              "process": process,
+              "output": { "type": "string", "enum": ["inline", "file"],
+                  "description": "返却形式。inline（既定）は画像とメタ情報を直接返し、file は一時フォルダへ保存してパスを返す" },
+              "format": { "type": "string", "enum": ["png", "jpeg"],
+                  "description": "画像形式（既定は png）" },
+              "max_width": { "type": "integer",
+                  "minimum": crate::window::MIN_RESIZE_WIDTH,
+                  "maximum": crate::window::MAX_RESIZE_WIDTH,
+                  "description": "縮小時の最大横幅ピクセル（64〜7680、アスペクト比を維持して縮小。省くと原寸）" } } } },
     ])
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
 
     use axum::{
         body::{Body, to_bytes},
@@ -171,6 +209,10 @@ mod tests {
         launch::fake::FakeLauncher,
         mouse::{Motion, MouseButton, fake::FakePointer},
         server::{AppState, app},
+        window::{
+            CapturedFrame, OccludingWindow, Rect, WindowDetails, WindowError, WindowState,
+            fake::FakeWindowInspector,
+        },
     };
 
     const CONFIG: &str = "buttons:
@@ -278,7 +320,9 @@ mod tests {
             needs("mouse_wheel"),
             json!(["process", "x", "y", "notches"])
         );
-        assert_eq!(tools.len(), 4);
+        assert_eq!(needs("window_state"), json!(["process"]));
+        assert_eq!(needs("window_screenshot"), json!(["process"]));
+        assert_eq!(tools.len(), 6);
     }
 
     #[tokio::test]
@@ -424,5 +468,289 @@ mod tests {
         let (status, _) = post(state, None, click).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(pointer.done.lock().unwrap().len(), 2);
+    }
+
+    fn test_screenshot_dir() -> std::path::PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        std::env::temp_dir().join(format!(
+            "windows-link-mcp-tests-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    #[tokio::test]
+    async fn window_state_reports_geometry_occlusion_and_absent_or_minimized() {
+        let inspector = Arc::new(FakeWindowInspector::default());
+        let cover = Rect {
+            x: 300,
+            y: 200,
+            width: 400,
+            height: 200,
+        };
+        inspector.set_state(
+            "BlueArchive.exe",
+            Ok(WindowState::found(
+                "BlueArchive.exe".into(),
+                WindowDetails {
+                    title: "Blue Archive".into(),
+                    pid: 4242,
+                    visible: true,
+                    minimized: false,
+                    in_front: false,
+                    client_rect: Some(Rect {
+                        x: 100,
+                        y: 50,
+                        width: 1920,
+                        height: 1080,
+                    }),
+                    occluding_windows: vec![OccludingWindow {
+                        title: "Confirm".into(),
+                        process: "launcher.exe".into(),
+                        pid: 99,
+                        rect: cover,
+                        overlap_rect: cover,
+                    }],
+                },
+            )),
+        );
+        inspector.set_state(
+            "notepad.exe",
+            Ok(WindowState::found(
+                "notepad.exe".into(),
+                WindowDetails {
+                    title: "Untitled - Notepad".into(),
+                    pid: 777,
+                    visible: true,
+                    minimized: true,
+                    in_front: false,
+                    client_rect: None,
+                    occluding_windows: Vec::new(),
+                },
+            )),
+        );
+
+        let state = state().0.with_window_inspector(inspector);
+
+        let (failed, body) = tool(
+            state.clone(),
+            "window_state",
+            json!({ "process": "BlueArchive.exe" }),
+        )
+        .await;
+        assert!(!failed);
+        assert_eq!(body["found"], true);
+        assert_eq!(body["title"], "Blue Archive");
+        assert_eq!(body["pid"], 4242);
+        assert_eq!(body["visible"], true);
+        assert_eq!(body["minimized"], false);
+        assert_eq!(body["in_front"], false);
+        assert_eq!(
+            body["client_rect"],
+            json!({ "x": 100, "y": 50, "width": 1920, "height": 1080 })
+        );
+        assert_eq!(body["occluded"], true);
+        assert_eq!(body["occluding_windows"][0]["process"], "launcher.exe");
+
+        // Minimized window reports minimized: true without crashing.
+        let (failed, body) = tool(
+            state.clone(),
+            "window_state",
+            json!({ "process": "notepad.exe" }),
+        )
+        .await;
+        assert!(!failed);
+        assert_eq!(body["found"], true);
+        assert_eq!(body["minimized"], true);
+        assert_eq!(body["client_rect"], Value::Null);
+
+        // Absent window reports found: false without crashing.
+        let (failed, body) = tool(
+            state.clone(),
+            "window_state",
+            json!({ "process": "missing.exe" }),
+        )
+        .await;
+        assert!(!failed);
+        assert_eq!(body["found"], false);
+        assert_eq!(body["occluded"], false);
+        assert_eq!(body["occluding_windows"], json!([]));
+
+        // Full path in process is rejected with a structured error.
+        let (failed, body) = tool(
+            state,
+            "window_state",
+            json!({ "process": "C:\\Windows\\notepad.exe" }),
+        )
+        .await;
+        assert!(failed);
+        assert_eq!(body["error"], "invalid_window_state");
+    }
+
+    #[tokio::test]
+    async fn window_screenshot_returns_inline_image_and_file_outputs() {
+        let dir = test_screenshot_dir();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let inspector = Arc::new(FakeWindowInspector::default());
+        let mut rgb = Vec::with_capacity(160 * 80 * 3);
+        for y in 0..80u8 {
+            for x in 0..160u8 {
+                rgb.extend_from_slice(&[x, y, 200]);
+            }
+        }
+        inspector.set_capture(
+            "BlueArchive.exe",
+            Ok(CapturedFrame {
+                width: 160,
+                height: 80,
+                rgb,
+                client_rect: Rect {
+                    x: 20,
+                    y: 40,
+                    width: 160,
+                    height: 80,
+                },
+            }),
+        );
+        let (base, _) = state();
+        let state = base
+            .with_window_inspector(inspector)
+            .with_screenshot_dir(dir.clone());
+
+        // Default inline PNG returns MCP image content + metadata text without duplicating base64.
+        let body = rpc(
+            state.clone(),
+            "tools/call",
+            json!({
+                "name": "window_screenshot",
+                "arguments": { "process": "BlueArchive.exe" }
+            }),
+        )
+        .await;
+        let result = &body["result"];
+        assert_eq!(result["isError"], false);
+        let content = result["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "image");
+        assert_eq!(content[0]["mimeType"], "image/png");
+        assert!(!content[0]["data"].as_str().unwrap().is_empty());
+        assert_eq!(content[1]["type"], "text");
+        let meta: Value = serde_json::from_str(content[1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(meta["output"], "inline");
+        assert_eq!(meta["format"], "png");
+        assert_eq!(meta["width"], 160);
+        assert_eq!(meta["height"], 80);
+        assert_eq!(
+            meta["client_rect"],
+            json!({ "x": 20, "y": 40, "width": 160, "height": 80 })
+        );
+        assert!(
+            meta.get("data").is_none(),
+            "base64 data is not duplicated in text metadata"
+        );
+
+        // Inline JPEG with max_width downscaling.
+        let body = rpc(
+            state.clone(),
+            "tools/call",
+            json!({
+                "name": "window_screenshot",
+                "arguments": {
+                    "process": "BlueArchive.exe",
+                    "format": "jpeg",
+                    "max_width": 80
+                }
+            }),
+        )
+        .await;
+        let content = body["result"]["content"].as_array().unwrap();
+        assert_eq!(content[0]["mimeType"], "image/jpeg");
+        let meta: Value = serde_json::from_str(content[1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(meta["width"], 80);
+        assert_eq!(meta["height"], 40);
+        assert_eq!(meta["original_width"], 160);
+        assert_eq!(meta["original_height"], 80);
+
+        // File output saves inside the configured temp directory and returns its path.
+        let (failed, meta) = tool(
+            state,
+            "window_screenshot",
+            json!({
+                "process": "BlueArchive.exe",
+                "output": "file",
+                "format": "png"
+            }),
+        )
+        .await;
+        assert!(!failed);
+        assert_eq!(meta["output"], "file");
+        let saved = std::path::PathBuf::from(meta["path"].as_str().unwrap());
+        assert_eq!(saved.parent(), Some(dir.as_path()));
+        let bytes = std::fs::read(&saved).unwrap();
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn window_screenshot_returns_structured_errors_for_missing_minimized_and_invalid() {
+        let inspector = Arc::new(FakeWindowInspector::default());
+        inspector.set_capture("minimized.exe", Err(WindowError::Minimized));
+        inspector.set_capture("empty.exe", Err(WindowError::EmptyWindow));
+        let (base, _) = state();
+        let state = base.with_window_inspector(inspector);
+
+        let (failed, body) = tool(
+            state.clone(),
+            "window_screenshot",
+            json!({ "process": "missing.exe" }),
+        )
+        .await;
+        assert!(failed);
+        assert_eq!(body["error"], "no_window");
+
+        let (failed, body) = tool(
+            state.clone(),
+            "window_screenshot",
+            json!({ "process": "minimized.exe" }),
+        )
+        .await;
+        assert!(failed);
+        assert_eq!(body["error"], "window_minimized");
+
+        let (failed, body) = tool(
+            state.clone(),
+            "window_screenshot",
+            json!({ "process": "empty.exe" }),
+        )
+        .await;
+        assert!(failed);
+        assert_eq!(body["error"], "empty_window");
+
+        let (failed, body) = tool(
+            state.clone(),
+            "window_screenshot",
+            json!({ "process": "BlueArchive.exe", "max_width": 32 }),
+        )
+        .await;
+        assert!(failed);
+        assert_eq!(body["error"], "invalid_screenshot");
+
+        // Even while automation.hold is active, read-only window inspection still works.
+        let pressed = app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/buttons/hands/press")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pressed.status(), StatusCode::OK);
+        let (failed, body) = tool(state, "window_state", json!({ "process": "missing.exe" })).await;
+        assert!(!failed);
+        assert_eq!(body["found"], false);
     }
 }

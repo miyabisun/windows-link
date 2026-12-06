@@ -24,3 +24,4 @@ pub mod shop;
 pub mod steam;
 pub mod touch;
 pub mod update;
+pub mod window;

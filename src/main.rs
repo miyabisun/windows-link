@@ -42,6 +42,7 @@ use windows_link::{
         windows::{WindowsDisplays, start_hook},
     },
     update::{self, Updater, api as update_api, swap},
+    window::windows::WindowsInspector,
 };
 
 const USAGE: &str = "usage: windows-link [devices | discord-servers | --version]
@@ -161,6 +162,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .with_highlights(highlights)
         .with_highlight_colors(colors)
         .with_pointer(Arc::new(WindowsPointer::new(Arc::new(WindowsLauncher))))
+        .with_window_inspector(Arc::new(WindowsInspector))
         .with_process_watch(Arc::new(WindowsWatch::start(changes.clone())));
     if highlighting {
         state = state.with_arrow(Arc::new(cursor::windows::WindowsArrow::new(data_dir())));

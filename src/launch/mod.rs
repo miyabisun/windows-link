@@ -136,7 +136,7 @@ pub mod windows {
     /// The running processes by ID and lowercase file name, read from the system in one
     /// call: a `ToolHelp` snapshot, which maps its copy of the list again for every
     /// process stepped to, took three times as long.
-    pub(super) fn snapshot() -> Vec<(u32, String)> {
+    pub(crate) fn snapshot() -> Vec<(u32, String)> {
         // Kept between readings (the list is a few hundred kilobytes); `u64`s, so the
         // entries the system writes are aligned.
         static BUFFER: Mutex<Vec<u64>> = Mutex::new(Vec::new());
@@ -206,7 +206,7 @@ pub mod windows {
     }
 
     /// The executable's full path, when Windows lets this user read it.
-    fn exe_path(pid: u32) -> Option<PathBuf> {
+    pub(crate) fn exe_path(pid: u32) -> Option<PathBuf> {
         // SAFETY: the process handle is used only after `OpenProcess` succeeded and is closed
         // exactly once; `buffer` and `len` describe the same writable buffer, and only the `len`
         // characters written are read back.

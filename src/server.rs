@@ -1,6 +1,6 @@
 //! HTTP API: button list, press, and a WebSocket stream of state changes.
 
-use std::{sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -39,6 +39,10 @@ use crate::{
         WheelRequest,
     },
     power,
+    window::{
+        self, NoWindowInspector, ScreenshotOutput, ScreenshotRequest, WindowError, WindowInspector,
+        WindowStateRequest,
+    },
 };
 
 /// Library pictures read from this PC, by `<button>/<item>`, with their media type.
@@ -72,6 +76,11 @@ pub struct AppState {
     /// Clicks, drags and turns the wheel with the mouse board (`POST /mouse/click`,
     /// `/mouse/drag` and `/mouse/wheel`).
     pointer: Arc<dyn Pointer>,
+    /// Inspects and captures a running program's main window (`POST /window/state` and
+    /// `POST /window/screenshot`).
+    windows: Arc<dyn WindowInspector>,
+    /// Directory outside the repository where `output: "file"` screenshots are written.
+    screenshot_dir: PathBuf,
     /// Tells when a program the buttons show as running exits.
     watch: Arc<dyn ProcessWatch>,
 }
@@ -117,6 +126,8 @@ impl AppState {
             arrow: Arc::new(NoArrow),
             arrow_shown: Arc::default(),
             pointer: Arc::new(NoMouse),
+            windows: Arc::new(NoWindowInspector),
+            screenshot_dir: window::default_screenshot_dir(),
             watch: Arc::new(NoWatch),
         }
     }
@@ -229,6 +240,20 @@ impl AppState {
     #[must_use]
     pub fn with_pointer(mut self, pointer: Arc<dyn Pointer>) -> Self {
         self.pointer = pointer;
+        self
+    }
+
+    /// Inspect and capture windows through `inspector` (tests use a fake).
+    #[must_use]
+    pub fn with_window_inspector(mut self, inspector: Arc<dyn WindowInspector>) -> Self {
+        self.windows = inspector;
+        self
+    }
+
+    /// Override the directory where `output: "file"` screenshots are written (for tests).
+    #[must_use]
+    pub fn with_screenshot_dir(mut self, dir: PathBuf) -> Self {
+        self.screenshot_dir = dir;
         self
     }
 
@@ -485,6 +510,8 @@ pub fn app(state: AppState) -> Router {
                 .route("/mouse/wheel", post(turn_wheel))
                 .route("/mouse/click", post(click))
                 .route("/mouse/drag", post(drag))
+                .route("/window/state", post(window_state))
+                .route("/window/screenshot", post(window_screenshot))
                 .route_layer(middleware::from_fn(own_pages_only)),
         )
         .with_state(state);
@@ -689,6 +716,147 @@ async fn click(State(state): State<AppState>, Json(request): Json<ClickRequest>)
 /// Drag with the mouse board inside a program's window.
 async fn drag(State(state): State<AppState>, Json(request): Json<DragRequest>) -> Response {
     use_mouse(&state, request.into()).await
+}
+
+/// Inspect a running program's main window (geometry, focus and Z-order occlusion).
+async fn window_state(
+    State(state): State<AppState>,
+    Json(request): Json<WindowStateRequest>,
+) -> Response {
+    let process = match window::plan_state(&request) {
+        Ok(process) => process,
+        Err(message) => return error(StatusCode::BAD_REQUEST, "invalid_window_state", &message),
+    };
+    let inspector = state.windows.clone();
+    match tokio::task::spawn_blocking(move || inspector.state(&process)).await {
+        Ok(Ok(info)) => Json(info).into_response(),
+        Ok(Err(WindowError::NoWindow)) => {
+            Json(window::WindowState::not_found(request.process)).into_response()
+        }
+        Ok(Err(WindowError::Minimized)) => error(
+            StatusCode::CONFLICT,
+            "window_minimized",
+            "the window is minimized",
+        ),
+        Ok(Err(WindowError::EmptyWindow)) => error(
+            StatusCode::CONFLICT,
+            "empty_window",
+            "the window has an empty client area",
+        ),
+        Ok(Err(WindowError::Failed(message))) => {
+            warn!(%message, "reading window state failed");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "window_state_failed",
+                &message,
+            )
+        }
+        Err(join) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            &join.to_string(),
+        ),
+    }
+}
+
+/// Capture a running program's main window client area on demand.
+async fn window_screenshot(
+    State(state): State<AppState>,
+    Json(request): Json<ScreenshotRequest>,
+) -> Response {
+    let plan = match window::plan_screenshot(&request) {
+        Ok(plan) => plan,
+        Err(message) => return error(StatusCode::BAD_REQUEST, "invalid_screenshot", &message),
+    };
+    let inspector = state.windows.clone();
+    let screenshot_dir = state.screenshot_dir.clone();
+    let process = plan.process.clone();
+    let captured = tokio::task::spawn_blocking(move || {
+        let frame = inspector
+            .capture(&plan.process)
+            .map_err(|err| window_capture_error(&plan.process, err))?;
+        let encoded = window::encode_screenshot(&frame, plan.format, plan.max_width)
+            .map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, "encode_failed", msg))?;
+        let captured_epoch_ms = window::now_epoch_ms();
+        let bytes_len = encoded.bytes.len();
+        let body = match plan.output {
+            ScreenshotOutput::Inline => {
+                let data = window::base64_encode(&encoded.bytes);
+                json!({
+                    "process": plan.process,
+                    "output": plan.output.as_str(),
+                    "format": encoded.format.as_str(),
+                    "mime_type": encoded.format.mime_type(),
+                    "width": encoded.width,
+                    "height": encoded.height,
+                    "original_width": encoded.original_width,
+                    "original_height": encoded.original_height,
+                    "bytes": bytes_len,
+                    "client_rect": frame.client_rect,
+                    "captured_epoch_ms": captured_epoch_ms,
+                    "data": data,
+                })
+            }
+            ScreenshotOutput::File => {
+                let path =
+                    window::save_screenshot_file(&screenshot_dir, encoded.format, &encoded.bytes)
+                        .map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, "save_failed", msg))?;
+                json!({
+                    "process": plan.process,
+                    "output": plan.output.as_str(),
+                    "path": path.to_string_lossy(),
+                    "format": encoded.format.as_str(),
+                    "mime_type": encoded.format.mime_type(),
+                    "width": encoded.width,
+                    "height": encoded.height,
+                    "original_width": encoded.original_width,
+                    "original_height": encoded.original_height,
+                    "bytes": bytes_len,
+                    "client_rect": frame.client_rect,
+                    "captured_epoch_ms": captured_epoch_ms,
+                })
+            }
+        };
+        Ok::<Value, (StatusCode, &'static str, String)>(body)
+    })
+    .await;
+    match captured {
+        Ok(Ok(body)) => Json(body).into_response(),
+        Ok(Err((status, code, message))) => {
+            if status.is_server_error() {
+                warn!(%process, code, %message, "window screenshot failed");
+            }
+            error(status, code, &message)
+        }
+        Err(join) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            &join.to_string(),
+        ),
+    }
+}
+
+fn window_capture_error(process: &str, err: WindowError) -> (StatusCode, &'static str, String) {
+    match err {
+        WindowError::NoWindow => (
+            StatusCode::CONFLICT,
+            "no_window",
+            format!("no running program named {process} has a window to capture"),
+        ),
+        WindowError::Minimized => (
+            StatusCode::CONFLICT,
+            "window_minimized",
+            format!("the window of {process} is minimized and cannot be captured"),
+        ),
+        WindowError::EmptyWindow => (
+            StatusCode::CONFLICT,
+            "empty_window",
+            format!("the window of {process} has an empty client area"),
+        ),
+        WindowError::Failed(message) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, "capture_failed", message)
+        }
+    }
 }
 
 /// Do what was asked of the mouse board in the window of the program the request
@@ -2776,6 +2944,14 @@ buttons:
             ("/mouse/click", click.clone()),
             ("/mouse/drag", drag_in_game(0.2)),
             ("/mouse/wheel", wheel(1)),
+            (
+                "/window/state",
+                serde_json::json!({ "process": "BlueArchive.exe" }),
+            ),
+            (
+                "/window/screenshot",
+                serde_json::json!({ "process": "BlueArchive.exe" }),
+            ),
         ] {
             let status = from("http://evil.example:4730", uri, body).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
