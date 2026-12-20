@@ -189,7 +189,7 @@ try {
             -FilePaths @($assetPath, $checksumPath) `
             -Token $env:FORGEJO_TOKEN
     } else {
-        $remoteDir = (ssh -o BatchMode=yes $RemoteHost 'mktemp -d /tmp/windows-link-release.XXXXXX').Trim()
+        $remoteDir = (ssh -n -o BatchMode=yes $RemoteHost 'mktemp -d /tmp/windows-link-release.XXXXXX').Trim()
         if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($remoteDir) -or -not $remoteDir.StartsWith('/tmp/windows-link-release.')) {
             throw "Failed to create temporary directory on $RemoteHost"
         }
@@ -322,7 +322,7 @@ PY
                 throw "Remote Forgejo publish via $RemoteHost failed with exit code $LASTEXITCODE"
             }
         } finally {
-            ssh -o BatchMode=yes $RemoteHost "rm -rf -- '$remoteDir'" 2>$null | Out-Null
+            ssh -n -o BatchMode=yes $RemoteHost "rm -rf -- '$remoteDir'" 2>$null | Out-Null
         }
     }
 } finally {

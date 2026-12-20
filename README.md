@@ -49,7 +49,7 @@ Download `windows-link-x86_64-pc-windows-msvc.exe` from the
 $dir = "$env:LOCALAPPDATA\Programs\windows-link"
 New-Item -ItemType Directory -Force $dir | Out-Null
 Invoke-WebRequest -OutFile "$dir\windows-link.exe" `
-  https://git.sis.jp/miyabisun/windows-link/releases/latest/download/windows-link-x86_64-pc-windows-msvc.exe
+  https://git.sis.jp/miyabisun/windows-link/releases/download/latest/windows-link-x86_64-pc-windows-msvc.exe
 & "$dir\windows-link.exe" devices   # list output devices and their IDs
 ```
 
