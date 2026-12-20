@@ -1,4 +1,4 @@
-//! Automatic updates from Forgejo Releases: on startup and every hour the server looks
+//! Automatic updates from GitHub Releases: on startup and every hour the server looks
 //! at the latest release, and when it is newer, downloads it, checks its SHA-256 and the
 //! version it reports, swaps it in place of the running exe and restarts without asking.
 //!
@@ -26,8 +26,10 @@ pub const CHECKSUM_ASSET: &str = "windows-link-x86_64-pc-windows-msvc.exe.sha256
 
 /// The public repository's web address; `WINDOWS_LINK_UPDATE_URL` overrides it. Its
 /// `/releases/latest` redirects to the latest release (`/releases/tag/<tag>`), whose
-/// files lie at `/releases/download/<tag>/<name>`.
-pub const DEFAULT_FEED: &str = "https://git.sis.jp/miyabisun/windows-link";
+/// files lie at `/releases/download/<tag>/<name>`. GitHub's API is not used: without a
+/// token it allows a home 60 calls an hour, shared by every machine there, and once they
+/// were spent the checks failed (2026-10-26).
+pub const DEFAULT_FEED: &str = "https://github.com/miyabisun/windows-link";
 
 pub const CHECK_INTERVAL: Duration = Duration::from_hours(1);
 
@@ -103,8 +105,9 @@ fn parse_feed(feed: &str) -> Result<(String, String, Option<u16>, String), Strin
 
 /// The release `/releases/latest` of the repository at `feed` sent to (`location`,
 /// `<repo>/releases/tag/<tag>` as a relative path or an absolute URL on the same feed),
-/// with where its exe and checksum file are.
-pub fn release_from_location(feed: &str, location: &str) -> Result<Release, String> {
+/// with where its exe and checksum file are. Returns `Ok(None)` when `/releases/latest`
+/// redirects to `<repo>/releases` because no release is published yet.
+pub fn release_from_location(feed: &str, location: &str) -> Result<Option<Release>, String> {
     let (feed_scheme, feed_host, feed_port, feed_path) = parse_feed(feed)?;
     let mismatch = || format!("redirect location {location} does not match feed {feed}");
     let location_path = if location.starts_with('/') && !location.starts_with("//") {
@@ -127,17 +130,17 @@ pub fn release_from_location(feed: &str, location: &str) -> Result<Release, Stri
     };
     let Some(tag) = after_releases.strip_prefix("/tag/") else {
         if after_releases.is_empty() || after_releases == "/" {
-            return Err("no release is published".into());
+            return Ok(None);
         }
         return Err(mismatch());
     };
     let version = Version::from_tag(tag).ok_or_else(|| format!("unexpected release tag {tag}"))?;
     let files = format!("{}/releases/download/{tag}", feed.trim_end_matches('/'));
-    Ok(Release {
+    Ok(Some(Release {
         version,
         exe_url: format!("{files}/{ASSET}"),
         checksum_url: format!("{files}/{CHECKSUM_ASSET}"),
-    })
+    }))
 }
 
 /// The digest in a `sha256sum`-style file, which must name exactly `asset`:
@@ -204,7 +207,7 @@ pub enum Outcome {
     UpToDate {
         latest: Version,
     },
-    /// The feed has no published release yet (e.g. Forgejo returns HTTP 404).
+    /// The feed has no published release yet (redirect to `/releases` or HTTP 404).
     NoRelease,
     /// The new exe is in place; call [`Updater::restart`].
     Restarting {
@@ -277,7 +280,9 @@ impl Updater {
         let Some(location) = feed::fetch_location(&latest)? else {
             return Ok(Outcome::NoRelease);
         };
-        let release = release_from_location(&self.feed, &location)?;
+        let Some(release) = release_from_location(&self.feed, &location)? else {
+            return Ok(Outcome::NoRelease);
+        };
         if release.version.cmp(&self.current) != Ordering::Greater {
             return Ok(Outcome::UpToDate {
                 latest: release.version,
@@ -397,20 +402,22 @@ mod tests {
         assert_eq!(Version(1, 20, 3).to_string(), "1.20.3");
     }
 
-    const FEED: &str = "https://git.sis.jp/miyabisun/windows-link";
+    const FEED: &str = "https://github.com/miyabisun/windows-link";
 
     #[test]
-    fn default_feed_points_to_forgejo() {
+    fn default_feed_points_to_github() {
         assert_eq!(
             super::DEFAULT_FEED,
             FEED,
-            "default update feed should point to Forgejo"
+            "default update feed should point to GitHub"
         );
     }
 
     #[test]
     fn the_latest_release_is_where_its_page_sends_to() {
-        let picked = release_from_location(FEED, &format!("{FEED}/releases/tag/v0.2.0")).unwrap();
+        let picked = release_from_location(FEED, &format!("{FEED}/releases/tag/v0.2.0"))
+            .unwrap()
+            .expect("absolute URL should yield a release");
         assert_eq!(picked.version, Version(0, 2, 0), "absolute URL version");
         let files = format!("{FEED}/releases/download/v0.2.0");
         assert_eq!(
@@ -423,22 +430,24 @@ mod tests {
             format!("{files}/{CHECKSUM_ASSET}"),
             "absolute URL checksum"
         );
-        // Forgejo sends a repository-qualified relative path in Location.
-        let relative =
-            release_from_location(FEED, "/miyabisun/windows-link/releases/tag/v0.1.62").unwrap();
+        // Same-repository relative paths in Location are also accepted.
+        let relative = release_from_location(FEED, "/miyabisun/windows-link/releases/tag/v0.1.62")
+            .unwrap()
+            .expect("relative same-repo location should yield a release");
         assert_eq!(
             relative.version,
             Version(0, 1, 62),
-            "relative Forgejo location version"
+            "relative location version"
         );
         assert_eq!(
             relative.exe_url,
             format!("{FEED}/releases/download/v0.1.62/{ASSET}"),
-            "relative Forgejo location exe"
+            "relative location exe"
         );
         // A test server on this machine may serve from the root path.
-        let local =
-            release_from_location("http://127.0.0.1:4799/", "/releases/tag/v0.3.1").unwrap();
+        let local = release_from_location("http://127.0.0.1:4799/", "/releases/tag/v0.3.1")
+            .unwrap()
+            .expect("local server root path should yield a release");
         assert_eq!(
             local.exe_url,
             format!("http://127.0.0.1:4799/releases/download/v0.3.1/{ASSET}"),
@@ -452,10 +461,10 @@ mod tests {
             "/other/windows-link/releases/tag/v0.2.0",
             "/miyabisun/other-repo/releases/tag/v0.2.0",
             "/releases/tag/v0.2.0",
-            "https://git.sis.jp/other/windows-link/releases/tag/v0.2.0",
-            "https://git.sis.jp/miyabisun/windows-link-evil/releases/tag/v0.2.0",
+            "https://github.com/other/windows-link/releases/tag/v0.2.0",
+            "https://github.com/miyabisun/windows-link-evil/releases/tag/v0.2.0",
             "https://evil.example/miyabisun/windows-link/releases/tag/v0.2.0",
-            "http://git.sis.jp/miyabisun/windows-link/releases/tag/v0.2.0",
+            "http://github.com/miyabisun/windows-link/releases/tag/v0.2.0",
             "//evil.example/miyabisun/windows-link/releases/tag/v0.2.0",
         ] {
             assert!(
@@ -469,7 +478,18 @@ mod tests {
     fn no_release_or_an_odd_tag_is_no_update() {
         assert_eq!(
             release_from_location(FEED, &format!("{FEED}/releases")),
-            Err("no release is published".to_owned())
+            Ok(None),
+            "redirect to /releases means no release is published"
+        );
+        assert_eq!(
+            release_from_location(FEED, &format!("{FEED}/releases/")),
+            Ok(None),
+            "redirect to /releases/ means no release is published"
+        );
+        assert_eq!(
+            release_from_location(FEED, "/miyabisun/windows-link/releases"),
+            Ok(None),
+            "relative redirect to /releases means no release is published"
         );
         for odd in ["nightly", "v0.2", "v0.2.0-rc.1", "v0.2.0/x", ""] {
             assert!(
@@ -520,7 +540,7 @@ mod tests {
     }
 
     #[test]
-    fn check_treats_unpublished_404_as_no_release() {
+    fn check_treats_unpublished_404_and_releases_redirect_as_no_release() {
         let feed = serve_feed("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
         let updater = Updater::for_test(feed, Version(0, 1, 62));
         assert_eq!(
@@ -528,12 +548,22 @@ mod tests {
             Ok(Outcome::NoRelease),
             "404 on /releases/latest must be treated as no published release"
         );
+
+        let redirect_feed = serve_feed(
+            "HTTP/1.1 302 Found\r\nLocation: /miyabisun/windows-link/releases\r\nContent-Length: 0\r\n\r\n",
+        );
+        let updater = Updater::for_test(redirect_feed, Version(0, 1, 62));
+        assert_eq!(
+            updater.check(),
+            Ok(Outcome::NoRelease),
+            "redirect to /releases must be treated as no published release"
+        );
     }
 
     #[test]
-    fn check_accepts_forgejo_relative_redirect_and_rejects_other_repo() {
+    fn check_accepts_relative_redirect_and_rejects_other_repo() {
         let ok_feed = serve_feed(
-            "HTTP/1.1 303 See Other\r\nLocation: /miyabisun/windows-link/releases/tag/v0.1.62\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 302 Found\r\nLocation: /miyabisun/windows-link/releases/tag/v0.1.62\r\nContent-Length: 0\r\n\r\n",
         );
         let updater = Updater::for_test(ok_feed, Version(0, 1, 62));
         assert_eq!(
@@ -541,11 +571,11 @@ mod tests {
             Ok(Outcome::UpToDate {
                 latest: Version(0, 1, 62)
             }),
-            "relative Forgejo redirect for the same repo should report up to date"
+            "relative redirect for the same repo should report up to date"
         );
 
         let wrong_repo = serve_feed(
-            "HTTP/1.1 303 See Other\r\nLocation: /other/windows-link/releases/tag/v0.2.0\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 302 Found\r\nLocation: /other/windows-link/releases/tag/v0.2.0\r\nContent-Length: 0\r\n\r\n",
         );
         let updater = Updater::for_test(wrong_repo, Version(0, 1, 62));
         assert!(

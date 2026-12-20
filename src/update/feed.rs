@@ -32,7 +32,7 @@ fn is_loopback(url: &str) -> bool {
 }
 
 /// Where `url` sends to: the `Location` of its redirect, or `None` when the server
-/// answers `404` (for example Forgejo when no release is published yet).
+/// answers `404` (when no release is published yet).
 pub fn fetch_location(url: &str) -> Result<Option<String>, String> {
     let response = match agent(url, 0).get(url).call() {
         Ok(response) => response,
@@ -115,7 +115,7 @@ mod tests {
             "spoofed loopback host must require HTTPS"
         );
         assert!(
-            !is_loopback("https://git.sis.jp/x/y/releases/latest"),
+            !is_loopback("https://github.com/x/y/releases/latest"),
             "HTTPS URL is not plain HTTP loopback"
         );
     }

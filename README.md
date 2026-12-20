@@ -1,7 +1,7 @@
 # windows-link
 
 A small resident Windows server that exposes PC controls as **buttons** over a local HTTP
-API. It is the backend for [windows-deck](https://git.sis.jp/miyabisun/windows-deck), a
+API. It is the backend for [windows-deck](https://github.com/miyabisun/windows-deck), a
 Stream Deck style touch panel, but any HTTP or WebSocket client can use it.
 
 Each button does one thing:
@@ -28,7 +28,7 @@ It also keeps the mouse cursor where it was when you touch a touch screen (see
 [Touch and the mouse cursor](#touch-and-the-mouse-cursor)), lets a panel follow and switch
 Windows virtual desktops, darkens every monitor but the panel's and mutes the PC while it
 rests (see [Resting](#resting)), stays connected to [home-link](#home-link) so it can rest
-and wake the PC too, and updates itself from Forgejo Releases (see [Updates](#updates)).
+and wake the PC too, and updates itself from GitHub Releases (see [Updates](#updates)).
 With a [mouse board](#mouse-board) plugged in, it clicks, drags and scrolls in a
 program's window as a real mouse does, for scripts over the API and for agents over
 [MCP](#mcp).
@@ -41,7 +41,7 @@ program's window as a real mouse does, for scripts over the API and for agents o
 ## Install
 
 Download `windows-link-x86_64-pc-windows-msvc.exe` from the
-[latest release](https://git.sis.jp/miyabisun/windows-link/releases/latest) and save it as
+[latest release](https://github.com/miyabisun/windows-link/releases/latest) and save it as
 `%LOCALAPPDATA%\Programs\windows-link\windows-link.exe`, then register it to
 [start at logon](#start-at-logon). From PowerShell:
 
@@ -49,7 +49,7 @@ Download `windows-link-x86_64-pc-windows-msvc.exe` from the
 $dir = "$env:LOCALAPPDATA\Programs\windows-link"
 New-Item -ItemType Directory -Force $dir | Out-Null
 Invoke-WebRequest -OutFile "$dir\windows-link.exe" `
-  https://git.sis.jp/miyabisun/windows-link/releases/download/latest/windows-link-x86_64-pc-windows-msvc.exe
+  https://github.com/miyabisun/windows-link/releases/latest/download/windows-link-x86_64-pc-windows-msvc.exe
 & "$dir\windows-link.exe" devices   # list output devices and their IDs
 ```
 
@@ -71,7 +71,7 @@ The server reads these environment variables:
 | `PORT` | `4730` | TCP port to listen on |
 | `LOG_LEVEL` | `info` | `off`, `error`, `warn`, `info`, `debug` or `trace` |
 | `WINDOWS_LINK_CONFIG` | `%LOCALAPPDATA%\windows-link\config.yaml` | configuration file |
-| `WINDOWS_LINK_UPDATE_URL` | `https://git.sis.jp/miyabisun/windows-link` | the repository [updates](#updates) come from (its web address, not the API) |
+| `WINDOWS_LINK_UPDATE_URL` | `https://github.com/miyabisun/windows-link` | the repository [updates](#updates) come from (its web address, not the API) |
 | `WINDOWS_LINK_SECRETS` | `%LOCALAPPDATA%\windows-link\secrets.yaml` | credentials for outside services ([Discord](#discord), [Steam](#steam-library)) |
 
 The release build has no console window. When it is started without a terminal (for
@@ -815,7 +815,7 @@ a DisplayPort one may drop out of Windows altogether.
 ## home-link
 
 With `home_link` in `config.yaml`, the server keeps a WebSocket open to
-[home-link](https://git.sis.jp/miyabisun/home-link), whose screen, API and MCP can then rest
+[home-link](https://github.com/miyabisun/home-link), whose screen, API and MCP can then rest
 and wake this PC. The PC connects out, so no inbound port is opened.
 
 ```yaml
@@ -860,10 +860,11 @@ audio sessions are not reachable from the service session.
 
 ## Updates
 
-The installed server checks the latest Forgejo release when it starts and every hour. It
-reads the release's tag from where `https://git.sis.jp/miyabisun/windows-link/releases/latest`
-redirects to (a `404` when no release is published yet is treated as no update). When the
-release is newer than itself it updates without asking:
+The installed server checks the latest GitHub release when it starts and every hour. It
+reads the release's tag from where `https://github.com/miyabisun/windows-link/releases/latest`
+redirects to, not from GitHub's API, whose 60 calls an hour without a token every machine at
+home shares (a redirect to `/releases` or a `404` when no release is published yet is treated
+as no update). When the release is newer than itself it updates without asking:
 
 1. downloads the exe and its `.sha256` file over HTTPS from
    `releases/download/<tag>/` and checks the SHA-256,
@@ -889,13 +890,13 @@ of "disconnected". Debug builds and copies run from anywhere other than
 - `502 {"error": "update", "message": …}` when the release could not be fetched or
   checked
 
-Releases are cut and published to Forgejo with the scripts in `tools/release/`:
+Releases are built and published by GitHub Actions when a `vX.Y.Z` tag is pushed
+(`.github/workflows/release.yml`); the tag must match the version in `Cargo.toml`:
 
 ```powershell
 .\tools\release\bump-patch.ps1      # bump Cargo.toml / Cargo.lock, commit and tag vX.Y.Z
-git push origin main --follow-tags
-.\tools\release\publish-release.ps1 # build release exe + .sha256 and publish to Forgejo
-.\tools\release\deploy-local.ps1    # safely replace %LOCALAPPDATA%\Programs\windows-link\windows-link.exe
+git push origin main --follow-tags  # push main and tag to trigger GitHub Actions release
+.\tools\release\deploy-local.ps1    # optional: replace %LOCALAPPDATA%\Programs\windows-link\windows-link.exe locally
 ```
 
 ## Network exposure
@@ -941,7 +942,7 @@ cargo test --locked
 The button logic and the HTTP API are tested against an in-memory audio backend; the
 Windows Core Audio backend (`src/audio/windows.rs`) is exercised on a real machine.
 
-To try an update without publishing a release, serve a Forgejo-compatible repository from this
+To try an update without publishing a release, serve a GitHub-like repository from this
 machine (`/releases/latest` redirecting to `/releases/tag/vX.Y.Z`, the files under
 `/releases/download/vX.Y.Z/`) and point `WINDOWS_LINK_UPDATE_URL` at it (plain HTTP is accepted only for
 `127.0.0.1`, `localhost` and `[::1]`; every other URL must be HTTPS).

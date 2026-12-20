@@ -102,30 +102,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn update_check_returns_no_release_on_404() {
-        let feed = serve_feed("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
-        let app = router(Arc::new(Updater::for_test(feed, Version(0, 1, 62))));
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/update/check")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            response.status(),
-            StatusCode::OK,
-            "unpublished release should not return 502"
-        );
-        let body = to_bytes(response.into_body(), 1 << 16).await.unwrap();
-        let value: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(
-            value,
-            json!({ "result": "no_release", "current": "0.1.62" }),
-            "API should report no_release"
-        );
+    async fn update_check_returns_no_release_on_404_and_releases_redirect() {
+        for response_text in [
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 302 Found\r\nLocation: /miyabisun/windows-link/releases\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            let feed = serve_feed(response_text);
+            let app = router(Arc::new(Updater::for_test(feed, Version(0, 1, 62))));
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/update/check")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "unpublished release should not return 502"
+            );
+            let body = to_bytes(response.into_body(), 1 << 16).await.unwrap();
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                value,
+                json!({ "result": "no_release", "current": "0.1.62" }),
+                "API should report no_release"
+            );
+        }
     }
 }
