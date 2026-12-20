@@ -170,6 +170,7 @@ public static class WindowsLinkDetachedLauncher
 
             STARTUPINFOEX si = new STARTUPINFOEX();
             si.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
+            si.StartupInfo.lpDesktop = "WinSta0\\Default";
             si.lpAttributeList = attrList;
             PROCESS_INFORMATION pi;
             uint flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS;
@@ -209,6 +210,7 @@ public static class WindowsLinkDetachedLauncher
     {
         STARTUPINFO si = new STARTUPINFO();
         si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+        si.lpDesktop = "WinSta0\\Default";
         PROCESS_INFORMATION pi;
         if (!CreateProcessW(exePath, cmdLine, IntPtr.Zero, IntPtr.Zero, false, flags, IntPtr.Zero, workingDir, ref si, out pi))
         {
@@ -252,13 +254,24 @@ function Start-InstalledServer {
         [Parameter(Mandatory)][string]$WorkingDir
     )
 
-    $task = Get-ScheduledTask -TaskName 'windows-link' -ErrorAction SilentlyContinue
-    if ($null -ne $task -and $task.State -eq 'Ready') {
+    $taskDeadline = (Get-Date).AddSeconds(2)
+    while ($true) {
+        $task = Get-ScheduledTask -TaskName 'windows-link' -ErrorAction SilentlyContinue
+        if ($null -eq $task) {
+            break
+        }
         $actions = @($task.Actions)
-        if ($actions.Count -eq 1 -and $actions[0].Execute -ieq $ExePath) {
+        if ($actions.Count -ne 1 -or $actions[0].Execute -ine $ExePath) {
+            break
+        }
+        if ($task.State -eq 'Ready') {
             Start-ScheduledTask -TaskName 'windows-link'
             return 'scheduled-task'
         }
+        if ((Get-Date) -ge $taskDeadline) {
+            break
+        }
+        Start-Sleep -Milliseconds 100
     }
 
     $currentSession = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
