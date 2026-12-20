@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.96"
 license = "MIT"
 description = "Resident Windows server exposing audio, Discord and desktop controls over a local HTTP API"
-repository = "https://github.com/miyabisun/windows-link"
+repository = "https://git.sis.jp/miyabisun/windows-link"
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }

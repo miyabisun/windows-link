@@ -38,6 +38,10 @@ async fn check(State(updater): State<Arc<Updater>>) -> Response {
             "result": "up_to_date", "current": current, "latest": latest.to_string()
         }))
         .into_response(),
+        Ok(Ok(Outcome::NoRelease)) => Json(json!({
+            "result": "no_release", "current": current
+        }))
+        .into_response(),
         Ok(Ok(Outcome::Skipped { reason })) => Json(json!({
             "result": "skipped", "current": current, "reason": reason
         }))
@@ -63,5 +67,65 @@ async fn check(State(updater): State<Arc<Updater>>) -> Response {
             Json(json!({ "error": "internal", "message": join.to_string() })),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::Arc,
+        thread,
+    };
+
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    use super::router;
+    use crate::update::{Updater, Version};
+
+    fn serve_feed(response: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(response.as_bytes());
+        });
+        format!("http://{addr}/miyabisun/windows-link")
+    }
+
+    #[tokio::test]
+    async fn update_check_returns_no_release_on_404() {
+        let feed = serve_feed("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        let app = router(Arc::new(Updater::for_test(feed, Version(0, 1, 62))));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/update/check")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "unpublished release should not return 502"
+        );
+        let body = to_bytes(response.into_body(), 1 << 16).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value,
+            json!({ "result": "no_release", "current": "0.1.62" }),
+            "API should report no_release"
+        );
     }
 }
